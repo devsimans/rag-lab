@@ -10,6 +10,12 @@ const { embedTexts, formatTrace } = require('./lib/embeddings');
 const { createIndex } = require('./lib/indexes');
 const { buildBM25 } = require('./lib/bm25');
 const { firstStage, rerank } = require('./lib/ranking');
+const { runEvaluation } = require('./lib/evaluate');
+const qdrant = require('./lib/qdrant');
+const { runAgent } = require('./lib/agent');
+const { SAMPLE, syntheticDoc } = require('./lib/sample');
+const { listCases, runCase } = require('./lib/failures');
+const { buildPrompt, streamExtractive, streamOllama, groundingScores } = require('./lib/answer');
 
 const app = express();
 app.use(cors(), express.json({ limit: '10mb' }));
@@ -187,5 +193,134 @@ app.post('/api/search', handle(async (req, res) => {
     ms: Date.now() - started,
   });
 }));
+
+// ---------------------------------------------------------------------------
+// STEP 7: answer. Streams server-sent events: prompt -> tokens -> grounding check.
+// ---------------------------------------------------------------------------
+app.post('/api/answer', async (req, res) => {
+  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+  const send = event => res.write('data: ' + JSON.stringify(event) + '\n\n');
+  try {
+    const { question, ids = [], mode = 'extractive', model, budget = 200 } = req.body;
+    if (!ids.length) throw new Error('Run a search first');
+
+    // 1. Build the prompt from the top-ranked chunks that fit the token budget
+    const chunks = ids.map(id => ({ id, text: state.chunks[+id.slice(1)].text }));
+    const built = buildPrompt(question, chunks, +budget);
+    send({ type: 'prompt', ...built, budget: +budget });
+
+    // 2. Generate the answer, streaming each token to the UI
+    let answer = '';
+    const onToken = t => { answer += t; send({ type: 'token', t }); };
+    if (mode === 'ollama') await streamOllama(built.prompt, model, onToken);
+    else await streamExtractive(question, built.sources, onToken);
+
+    // 3. Check every sentence against the sources it cites
+    send({ type: 'grounding', sentences: groundingScores(answer, built.sources) });
+  } catch (err) { console.error(err); send({ type: 'error', message: err.message }); }
+  res.end();
+});
+
+// ---------------------------------------------------------------------------
+// STEP 8: evaluate. Grid-search chunking x retrieval setups against test questions.
+// Works on a copy of the document, so it never changes the pipeline state above.
+// ---------------------------------------------------------------------------
+app.post('/api/eval', handle(async (req, res) => {
+  if (!state.doc) throw new Error('Upload a document first');
+  res.json(await runEvaluation(state.doc.text, req.body));
+}));
+
+// ---------------------------------------------------------------------------
+// Demo documents (single source of truth for the UI's "sample" buttons)
+// ---------------------------------------------------------------------------
+app.get('/api/sample', (req, res) => res.json({ text: req.query.big ? syntheticDoc(+req.query.big) : SAMPLE }));
+
+// ---------------------------------------------------------------------------
+// STEP 9: HNSW visualiser. Replays one search through the graph, hop by hop.
+// ---------------------------------------------------------------------------
+app.post('/api/hnsw/trace', handle(async (req, res) => {
+  const index = state.indexes.hnsw;
+  if (!index) throw new Error('Build the "hnsw" index first (Store stage)');
+  const { query, ef = 8, k = 3 } = req.body;
+  if (!query?.trim()) throw new Error('Type a query first');
+
+  const { vecs } = await embedTexts([query], state.embedConfig), queryVec = vecs[0];
+  const log = [], found = index.search(queryVec, +k, 'cosine', +ef, log);   // `log` collects every hop
+  const ids = index.items.map(x => x.id), graph = index.graph();
+  res.json({
+    ...graph, hits: found.hits, examined: found.examined, total: ids.length, probed: found.probed,
+    steps: log.map(s => ({ layer: s.layer, from: ids[s.from], to: ids[s.to], score: s.score })),
+    points: state.points.map(p => ({ ...p, g: graph.levels[p.id] })), qpoint: state.pca.project(queryVec),
+  });
+}));
+
+// ---------------------------------------------------------------------------
+// STEP 10: real vector DB (Qdrant) side by side with our in-process indexes.
+// ---------------------------------------------------------------------------
+app.get('/api/qdrant/status', handle(async (req, res) => res.json(await qdrant.status())));
+
+// average wall-clock time of an async function over several runs (milliseconds)
+async function timeIt(fn, reps) {
+  await fn();                                    // warm-up run
+  const t0 = performance.now();
+  for (let i = 0; i < reps; i++) await fn();
+  return (performance.now() - t0) / reps;
+}
+
+app.post('/api/qdrant/compare', handle(async (req, res) => {
+  if (!state.vecs.length) throw new Error('Embed the chunks first');
+  const { query, k = 5, ef = 32 } = req.body;
+  if (!query?.trim()) throw new Error('Type a query first');
+
+  const records = state.chunks.map((c, i) => ({ id: c.id, vec: state.vecs[i], payload: { text: c.text } }));
+  if (!state.indexes.hnsw) { state.indexes.hnsw = createIndex('hnsw', { M: 8, efConstruction: 64 }); state.indexes.hnsw.build(records); }
+  const status = await qdrant.status();                                    // throws a helpful error if Qdrant is down
+  if (state.qdrantSyncedFor !== state.vecs) { await qdrant.sync(records); state.qdrantSyncedFor = state.vecs; }
+
+  const { vecs } = await embedTexts([query], state.embedConfig), queryVec = vecs[0];
+  const exact = () => topK(records, queryVec, +k, 'cosine');
+  const engines = [
+    { name: 'Flat (exact, in-process)', run: async () => exact(), reps: 20 },
+    { name: 'HNSW (our code, in-process)', run: async () => state.indexes.hnsw.search(queryVec, +k, 'cosine', +ef).hits, reps: 20 },
+    { name: 'Qdrant (real DB, over HTTP)', run: () => qdrant.search(queryVec, +k, +ef), reps: 10 },
+  ];
+  const out = [];
+  for (const e of engines) {
+    const hits = await e.run(), ms = await timeIt(e.run, e.reps);
+    // a hit counts as correct if its score ties or beats the exact k-th best score (many chunks tie exactly)
+    const kth = exact()[Math.min(+k, records.length) - 1].score;
+    out.push({ name: e.name, ms, hits, recall: hits.filter(h => h.score >= kth - 1e-5).length / Math.min(+k, records.length) });
+  }
+  res.json({ engines: out, total: records.length, dim: queryVec.length, qdrant: status });
+}));
+
+// ---------------------------------------------------------------------------
+// STEP 11: agent. Streams each step of the plan / retrieve / judge / rewrite / answer loop.
+// ---------------------------------------------------------------------------
+// hybrid retrieval used by the agent: vector + BM25 fused with RRF, exact search
+async function hybridRetrieve(query, k) {
+  const { vecs } = await embedTexts([query], state.embedConfig);
+  const vectorHits = topK(state.chunks.map((c, i) => ({ id: c.id, vec: state.vecs[i] })), vecs[0], 20, 'cosine');
+  const keywordHits = state.keywordSearch(query).filter(h => h.score > 0).slice(0, 20);
+  const rows = firstStage({ vectorMap: toRankMap(vectorHits), keywordMap: toRankMap(keywordHits), mode: 'hybrid', fusion: 'rrf', alpha: 0.5 });
+  return rows.slice(0, k).map(r => ({ id: r.id, text: state.chunks[+r.id.slice(1)].text }));
+}
+
+app.post('/api/agent', async (req, res) => {
+  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+  const emit = event => res.write('data: ' + JSON.stringify(event) + '\n\n');
+  try {
+    if (!state.vecs.length) throw new Error('Embed the chunks first');
+    const vocab = new Set(state.chunks.flatMap(c => tokenize(c.text)));       // every word that exists in the documents
+    await runAgent(req.body, { retrieve: hybridRetrieve, vocab, emit });
+  } catch (err) { console.error(err); emit({ kind: 'error', message: err.message }); }
+  res.end();
+});
+
+// ---------------------------------------------------------------------------
+// STEP 12: failure lab. Broken vs fixed runs on the sample document (independent of the pipeline state).
+// ---------------------------------------------------------------------------
+app.get('/api/failures', (req, res) => res.json({ cases: listCases() }));
+app.post('/api/failures/run', handle(async (req, res) => res.json(await runCase(req.body.id))));
 
 app.listen(3001, () => console.log('RAG Lab API on http://localhost:3001'));
